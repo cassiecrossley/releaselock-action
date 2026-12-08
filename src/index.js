@@ -1,13 +1,15 @@
 /**
  * releaselock-action
- * Dependency-free Node 20 JavaScript action.
- * Reads workflow uses: refs and posts them to POST /v1/scan/workflows.
+ * Node 20 JavaScript action with no npm install step.
+ * Parses workflow YAML for uses: refs, follows local actions, and posts
+ * the refs to POST /v1/scan/workflows.
  */
 'use strict';
 
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const yaml = require('./vendor/yaml.js');
 
 const DEFAULT_API_BASE = 'https://releaselock.dev';
 const DEFAULT_GLOB = '.github/workflows/*.yml,.github/workflows/*.yaml';
@@ -28,9 +30,16 @@ function getInput(env, name, fallback = '') {
   return value === undefined || value === '' ? fallback : value;
 }
 
+const BOOLEAN_TRUE = new Set(['true', '1', 'yes']);
+const BOOLEAN_FALSE = new Set(['false', '0', 'no']);
+
 function getBooleanInput(env, name, fallback = false) {
-  const value = String(getInput(env, name, fallback ? 'true' : 'false')).trim().toLowerCase();
-  return value === 'true' || value === '1' || value === 'yes';
+  const original = String(getInput(env, name, fallback ? 'true' : 'false')).trim();
+  const value = original.toLowerCase();
+  if (BOOLEAN_TRUE.has(value)) return true;
+  if (BOOLEAN_FALSE.has(value)) return false;
+  const shown = original.length > 40 ? `${original.slice(0, 40)}...` : original;
+  throw new Error(`Invalid value for ${name}: "${shown}". Expected true, false, yes, no, 1, or 0.`);
 }
 
 function normalizeFailOn(value) {
@@ -111,19 +120,266 @@ function walkMatch(root, patterns) {
     .filter((file) => matchers.some((re) => re.test(file.rel)));
 }
 
-function extractUsesRefs(yamlText) {
-  const refs = [];
-  const lines = String(yamlText || '').split(/\r?\n/);
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const match = line.match(/^\s*-?\s*uses:\s*['"]?([^'"\s#]+)['"]?\s*(?:#.*)?$/);
-    if (match && match[1]) {
-      refs.push({ ref: match[1], line: i + 1 });
+const MAX_YAML_DEPTH = 100;
+const MAX_LOCAL_FILES = 200;
+
+function lineOf(node, lineCounter) {
+  if (!node || !Array.isArray(node.range) || !lineCounter) return undefined;
+  const pos = lineCounter.linePos(node.range[0]);
+  if (!pos || !Number.isFinite(pos.line) || pos.line < 1) return undefined;
+  return pos.line;
+}
+
+function shortError(err) {
+  const message = err && err.message ? String(err.message) : String(err);
+  const line = message.split(/\r?\n/, 1)[0].trim();
+  if (!line) return 'Invalid YAML';
+  if (line.length <= 300) return line;
+  return `${line.slice(0, 300)}...`;
+}
+
+function resolveAlias(node, doc) {
+  let resolved;
+  try {
+    resolved = node.resolve(doc);
+  } catch (err) {
+    throw new Error(err && err.message ? err.message : 'Could not resolve a YAML alias');
+  }
+  if (!resolved) throw new Error(`Unresolved YAML alias *${node.source}`);
+  return resolved;
+}
+
+function keyName(node, doc, guard) {
+  if (!node) return '';
+  const seen = guard || new Set();
+  if (seen.has(node)) return '';
+  seen.add(node);
+  if (yaml.isAlias(node)) return keyName(resolveAlias(node, doc), doc, seen);
+  if (!yaml.isScalar(node) || typeof node.value !== 'string') return '';
+  return node.value;
+}
+
+function usesRef(node, doc, guard) {
+  if (!node) return '';
+  const seen = guard || new Set();
+  if (seen.has(node)) return '';
+  seen.add(node);
+  if (yaml.isAlias(node)) return usesRef(resolveAlias(node, doc), doc, seen);
+  if (!yaml.isScalar(node) || typeof node.value !== 'string') return '';
+  return node.value.trim();
+}
+
+function walkYaml(node, doc, lineCounter, refs, seen, depth) {
+  if (!node || typeof node !== 'object') return;
+  if (seen.has(node)) return;
+  if (depth > MAX_YAML_DEPTH) throw new Error('YAML is nested too deeply to scan safely.');
+  seen.add(node);
+  if (yaml.isAlias(node)) {
+    walkYaml(resolveAlias(node, doc), doc, lineCounter, refs, seen, depth + 1);
+    return;
+  }
+  if (yaml.isMap(node)) {
+    for (const pair of node.items) {
+      if (!pair) continue;
+      if (keyName(pair.key, doc) === 'uses') {
+        const ref = usesRef(pair.value, doc);
+        if (ref) {
+          refs.push({
+            ref,
+            line: lineOf(pair.value, lineCounter) || lineOf(pair.key, lineCounter),
+          });
+        }
+      }
+      walkYaml(pair.key, doc, lineCounter, refs, seen, depth + 1);
+      walkYaml(pair.value, doc, lineCounter, refs, seen, depth + 1);
+    }
+    return;
+  }
+  if (yaml.isSeq(node)) {
+    for (const item of node.items) {
+      walkYaml(item, doc, lineCounter, refs, seen, depth + 1);
     }
   }
+}
+
+function extractUsesRefs(yamlText) {
+  const text = String(yamlText || '');
+  const lineCounter = new yaml.LineCounter();
+  let docs;
+  try {
+    docs = yaml.parseAllDocuments(text, {
+      lineCounter,
+      logLevel: 'silent',
+      uniqueKeys: false,
+      strict: false,
+      maxAliasCount: 100,
+    });
+  } catch (err) {
+    throw new Error(shortError(err));
+  }
+  for (const doc of docs) {
+    for (const err of doc.errors || []) {
+      // A compact mapping such as `run: echo "k: v"` is rejected by a strict
+      // reading of YAML, but GitHub Actions runs it. The rest of the document
+      // is still parsed, and any real `uses` key inside it is still walked.
+      if (err.code === 'BLOCK_AS_IMPLICIT_KEY') continue;
+      throw new Error(shortError(err));
+    }
+  }
+  const refs = [];
+  for (const doc of docs) {
+    walkYaml(doc.contents, doc, lineCounter, refs, new Set(), 0);
+  }
   return refs;
+}
+
+function isLocalRef(ref) {
+  return typeof ref === 'string' && ref.startsWith('./') && !ref.includes('\0');
+}
+
+function isInsideRoot(rootReal, candidate) {
+  const rel = path.relative(rootReal, candidate);
+  if (rel === '') return true;
+  if (rel === '..' || rel.startsWith(`..${path.sep}`)) return false;
+  if (path.isAbsolute(rel)) return false;
+  return true;
+}
+
+function resolveLocalManifest(workspace, ref) {
+  let rootReal;
+  try {
+    rootReal = fs.realpathSync(path.resolve(workspace));
+  } catch (err) {
+    return { error: `Could not resolve workspace: ${err.message}` };
+  }
+  const raw = ref.slice(2).replace(/\/+$/, '');
+  const lexical = path.resolve(rootReal, raw);
+  if (!isInsideRoot(rootReal, lexical)) {
+    return { error: `Local ref "${ref}" resolves outside the workspace.` };
+  }
+  try {
+    fs.lstatSync(lexical);
+  } catch {
+    return { missing: true };
+  }
+  let real;
+  try {
+    real = fs.realpathSync(lexical);
+  } catch (err) {
+    return { error: `Could not resolve local ref "${ref}": ${err.message}` };
+  }
+  if (!isInsideRoot(rootReal, real)) {
+    return { error: `Local ref "${ref}" points outside the workspace.` };
+  }
+  let realStat;
+  try {
+    realStat = fs.statSync(real);
+  } catch (err) {
+    return { error: `Could not stat local ref "${ref}": ${err.message}` };
+  }
+  let manifest = null;
+  if (realStat.isDirectory()) {
+    for (const name of ['action.yml', 'action.yaml']) {
+      const candidate = path.join(real, name);
+      if (!fs.existsSync(candidate)) continue;
+      let fileReal;
+      try {
+        fileReal = fs.realpathSync(candidate);
+      } catch (err) {
+        return { error: `Could not resolve ${name} for "${ref}": ${err.message}` };
+      }
+      if (!isInsideRoot(rootReal, fileReal)) {
+        return { error: `Local ref "${ref}" points outside the workspace.` };
+      }
+      manifest = fileReal;
+      break;
+    }
+    if (!manifest) return { missing: true };
+  } else if (realStat.isFile()) {
+    const base = path.basename(real);
+    const yamlFile = base === 'action.yml' || base === 'action.yaml' || base.endsWith('.yml') || base.endsWith('.yaml');
+    if (!yamlFile) return { missing: true };
+    manifest = real;
+  } else {
+    return { missing: true };
+  }
+  const rel = path.relative(rootReal, manifest).split(path.sep).join('/');
+  return { full: manifest, rel };
+}
+
+function expandLocalRefs(workspace, found, visited) {
+  let opened = 0;
+  for (let i = 0; i < found.length; i += 1) {
+    const item = found[i];
+    if (!isLocalRef(item.ref)) continue;
+    const resolved = resolveLocalManifest(workspace, item.ref);
+    if (resolved.error) return resolved;
+    if (!resolved.full || visited.has(resolved.full)) continue;
+    if (opened >= MAX_LOCAL_FILES) {
+      return { error: `Too many local action files to scan (limit ${MAX_LOCAL_FILES}).` };
+    }
+    opened += 1;
+    visited.add(resolved.full);
+    let text;
+    try {
+      text = fs.readFileSync(resolved.full, 'utf8');
+    } catch (err) {
+      return { error: `Could not read ${resolved.rel}: ${err.message}` };
+    }
+    let refs;
+    try {
+      refs = extractUsesRefs(text);
+    } catch (err) {
+      return { error: `Could not parse ${resolved.rel}: ${shortError(err)}` };
+    }
+    for (const ref of refs) {
+      found.push({ ref: ref.ref, file: resolved.rel, line: ref.line });
+    }
+  }
+  return { added: opened };
+}
+
+function validateApiBase(apiBase) {
+  let url;
+  try {
+    url = new URL(apiBase);
+  } catch {
+    return { error: 'Invalid api-base. Use an absolute https URL. http is only allowed for localhost, 127.0.0.1, or ::1.' };
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  const local = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  const https = url.protocol === 'https:';
+  const httpLocal = url.protocol === 'http:' && local;
+  if (!https && !httpLocal) {
+    return { error: 'api-base must use https unless the host is localhost, 127.0.0.1, or ::1.' };
+  }
+  const endpoint = `${apiBase}/v1/scan/workflows`;
+  let endpointUrl;
+  try {
+    endpointUrl = new URL(endpoint);
+  } catch {
+    return { error: 'Invalid api-base. Use an absolute https URL. http is only allowed for localhost, 127.0.0.1, or ::1.' };
+  }
+  return { endpoint, origin: endpointUrl.origin };
+}
+
+function redactSecrets(message, endpoint) {
+  let text = String(message == null ? '' : message);
+  let url;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    return text;
+  }
+  if (url.href) text = text.split(url.href).join(url.origin);
+  if (endpoint) text = text.split(endpoint).join(url.origin);
+  if (url.username || url.password) {
+    text = text.split(`${url.username}:${url.password}@`).join('');
+    text = text.split(`${encodeURIComponent(url.username)}:${encodeURIComponent(url.password)}@`).join('');
+    if (url.password) text = text.split(url.password).join('');
+    if (url.username) text = text.split(url.username).join('');
+  }
+  return text;
 }
 
 function extractDockerfileFindings(text, relPath) {
@@ -161,7 +417,16 @@ function annotate(write, level, message, file, line) {
 }
 
 function escapeMd(value) {
-  return String(value == null ? '' : value).replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/`/g, '&#96;')
+    .replace(/\[/g, '&#91;')
+    .replace(/\]/g, '&#93;')
+    .replace(/\(/g, '&#40;')
+    .replace(/\|/g, '\\|')
+    .replace(/\r?\n/g, ' ');
 }
 
 function writeOutput(env, name, value) {
@@ -258,15 +523,37 @@ async function runReleaseLock(options = {}) {
   const writeErr = options.writeErr || ((line) => console.error(line));
   const workspace = options.workspace || env.GITHUB_WORKSPACE || process.cwd();
 
+  const outputs = {};
+  const failClosed = (message) => {
+    annotate(writeErr, 'error', message);
+    const summary = `## ReleaseLock gate\n\n${escapeMd(message)}\n\nThe job fails closed when the scan cannot be completed.\n`;
+    const payload = { ok: false, error: message, policy_failed: true };
+    outputs['policy-failed'] = 'true';
+    outputs['result-json'] = JSON.stringify(payload);
+    appendSummary(env, summary, write);
+    for (const [name, value] of Object.entries(outputs)) writeOutput(env, name, value);
+    return { exitCode: 1, outputs, summary };
+  };
+
+  let requireSha;
+  let scanDocker;
+  let anonymousUsage;
+  try {
+    requireSha = getBooleanInput(env, 'require-sha-pinning', true);
+    scanDocker = getBooleanInput(env, 'scan-dockerfiles', true);
+    anonymousUsage = getBooleanInput(env, 'anonymous-usage', true);
+  } catch (err) {
+    return failClosed(err && err.message ? err.message : String(err));
+  }
+
   const failOn = normalizeFailOn(getInput(env, 'fail-on', 'unlocked'));
-  const requireSha = getBooleanInput(env, 'require-sha-pinning', true);
   const allowList = normalizeAllowList(getInput(env, 'allow-list', ''));
-  const apiBase = getInput(env, 'api-base', DEFAULT_API_BASE).replace(/\/$/, '');
-  const scanDocker = getBooleanInput(env, 'scan-dockerfiles', true);
+  const apiBase = getInput(env, 'api-base', DEFAULT_API_BASE).trim().replace(/\/+$/, '');
+  const apiBaseCheck = validateApiBase(apiBase);
+  if (apiBaseCheck.error) return failClosed(apiBaseCheck.error);
   const onFailureInput = String(getInput(env, 'on-failure', 'fail')).trim().toLowerCase();
   const onFailure = normalizeOnFailure(onFailureInput);
   const workflowGlob = getInput(env, 'workflow-glob', DEFAULT_GLOB);
-  const anonymousUsage = getBooleanInput(env, 'anonymous-usage', true);
   const knownOnFailure = new Set(['', 'fail', 'error', 'warn', 'warning']);
 
   if (!knownOnFailure.has(onFailureInput)) {
@@ -278,6 +565,7 @@ async function runReleaseLock(options = {}) {
   write(`ReleaseLock: scanning ${workflowFiles.length} workflow file(s)`);
 
   const found = [];
+  const visited = new Set();
   for (const file of workflowFiles) {
     let text;
     try {
@@ -286,10 +574,25 @@ async function runReleaseLock(options = {}) {
       annotate(write, 'warning', `Could not read ${file.rel}: ${err.message}`);
       continue;
     }
-    for (const ref of extractUsesRefs(text)) {
+    let refs;
+    try {
+      refs = extractUsesRefs(text);
+    } catch (err) {
+      return failClosed(`Could not parse ${file.rel}: ${shortError(err)}`);
+    }
+    try {
+      visited.add(fs.realpathSync(file.full));
+    } catch {
+      visited.add(path.resolve(file.full));
+    }
+    for (const ref of refs) {
       found.push({ ref: ref.ref, file: file.rel, line: ref.line });
     }
   }
+
+  const expanded = expandLocalRefs(workspace, found, visited);
+  if (expanded.error) return failClosed(expanded.error);
+  if (expanded.added) write(`ReleaseLock: read ${expanded.added} local action file(s)`);
 
   const findings = [];
   if (scanDocker) {
@@ -305,7 +608,6 @@ async function runReleaseLock(options = {}) {
     }
   }
 
-  const outputs = {};
   const finish = (exitCode, summary, resultJson) => {
     outputs['policy-failed'] = exitCode === 0 && resultJson && resultJson.policy_failed === false ? 'false' : outputs['policy-failed'];
     appendSummary(env, summary, write);
@@ -350,8 +652,8 @@ async function runReleaseLock(options = {}) {
       require_sha_pinning: requireSha,
       allow_list: allowList,
     };
-    const endpoint = `${apiBase}/v1/scan/workflows`;
-    write(`ReleaseLock: POST ${endpoint} (${uniqueRefs.length} ref(s))`);
+    const endpoint = apiBaseCheck.endpoint;
+    write(`ReleaseLock: POST ${apiBaseCheck.origin} (${uniqueRefs.length} ref(s))`);
     try {
       const res = await fetchImpl(endpoint, {
         method: 'POST',
@@ -362,6 +664,7 @@ async function runReleaseLock(options = {}) {
           ...usageHeaders(env, anonymousUsage),
         },
         body: JSON.stringify(payload),
+        redirect: 'error',
         signal: AbortSignal.timeout(60000),
       });
       const text = await res.text();
@@ -375,7 +678,7 @@ async function runReleaseLock(options = {}) {
         throw new Error(detail || `HTTP ${res.status}`);
       }
     } catch (err) {
-      const message = err && err.message ? err.message : String(err);
+      const message = redactSecrets(err && err.message ? err.message : String(err), endpoint);
       annotate(writeErr, 'error', `ReleaseLock API error: ${message}`);
       const summary = `## ReleaseLock gate\n\nThe scan API request failed: ${escapeMd(message)}\n\nThe job fails closed when the API cannot be evaluated.\n`;
       const payload = { ok: false, error: message, policy_failed: true };

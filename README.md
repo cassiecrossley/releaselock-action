@@ -2,7 +2,11 @@
 
 GitHub Action that checks the `uses:` refs in your workflows against the public [ReleaseLock](https://releaselock.dev) API. It fails or warns when a dependency is not locked down (immutable, attested, or pinned to a full commit SHA), using the bar you set.
 
-The action is dependency-free JavaScript and runs on Node 20. `action.yml` points at `src/index.js`, so the job does not need `npm install` or a bundled `dist/` file.
+The action has no npm dependencies and runs on Node 20. `action.yml` points at `src/index.js`, so the job does not need `npm install` or a bundled `dist/` file. YAML parsing is vendored under `src/vendor/`.
+
+Workflow files are parsed as YAML. Every `uses` value is collected, including action steps and job-level reusable workflow calls, whether the value is quoted, tagged, written in flow style, or placed on the following line. A workflow or action file that is not valid YAML fails the job.
+
+A `uses` value that starts with `./` is resolved from the repository root. If it is a directory, the action reads `action.yml` or `action.yaml` and adds the `uses` values inside it. If it points at a workflow YAML file the glob did not already read, that file is read the same way. Nested local actions are followed. Each file is read once, so a cycle cannot loop. A local path that resolves outside the workspace fails the job.
 
 ## Usage
 
@@ -44,11 +48,13 @@ To fail when checkout itself is Unlocked, remove `allow-list`. To enforce SHA pi
 | `fail-on` | `unlocked` | Integrity bar sent as `fail_on`. See the live bars below. |
 | `require-sha-pinning` | `true` | Fail `uses:` refs that are not a full 40-character commit SHA. |
 | `allow-list` | empty | Comma-separated `owner/repo` or `owner/repo@ref` exemptions. A match skips integrity and SHA pin failures. Wildcards are not supported. |
-| `api-base` | `https://releaselock.dev` | API origin, no trailing slash. |
+| `api-base` | `https://releaselock.dev` | API origin, no trailing slash. Must be `https`. `http` is accepted only for `localhost`, `127.0.0.1`, or `::1`. |
 | `scan-dockerfiles` | `true` | Warn on Dockerfile `ADD`/`COPY` http(s) URLs and `curl` piped to a shell. Warnings do not fail the job. |
 | `workflow-glob` | `.github/workflows/*.yml,.github/workflows/*.yaml` | Comma-separated workflow globs, relative to the workspace. |
 | `on-failure` | `fail` | `fail` exits non-zero when the policy matches. `warn` records warnings and leaves the job green. API errors still fail the job. |
 | `anonymous-usage` | `true` | Sends a one-way hash of the repo name so ReleaseLock can count how many repos use the gate. The repo name itself is never sent. Set to `false` to turn it off. |
+
+`require-sha-pinning`, `scan-dockerfiles`, and `anonymous-usage` accept `true`, `false`, `yes`, `no`, `1`, and `0`. Any other value fails the job.
 
 ## Outputs
 
@@ -57,7 +63,7 @@ To fail when checkout itself is Unlocked, remove `allow-list`. To enforce SHA pi
 | `policy-failed` | `true` or `false` from the scan. Stays `true` when `on-failure` is `warn`. |
 | `result-json` | JSON body from `POST /v1/scan/workflows`. |
 
-The step also writes a Markdown table to the job summary, with one row per ref.
+The step also writes a Markdown table to the job summary, with one row per ref. Values returned by the API are escaped in that table so HTML tags and markdown links cannot be injected into the summary.
 
 ## API
 
@@ -96,7 +102,7 @@ These are the bars the live API applied, not a ladder assumed by an older scaffo
 
 Aliases `checksums only`, `checksums_only`, and `off` (`none`) are normalized before the request.
 
-Local actions (`./` and `./path`) and `docker://` images are classified by the API and do not fail the policy by themselves. A docker action without `@sha256:` gets a warning. A ref the API cannot parse (for example `actions/checkout` with no `@ref`) is Unknown and fails the unlocked bar.
+Local actions (`./` and `./path`) and `docker://` images are classified by the API and do not fail the policy by themselves. Before that request, this action reads a local composite action and adds the `uses` refs from its steps, including actions nested inside it. Those third-party refs are checked like any other ref. A docker action without `@sha256:` gets a warning. A ref the API cannot parse (for example `actions/checkout` with no `@ref`) is Unknown and fails the unlocked bar.
 
 ### Endpoints that are not the gate
 
@@ -127,3 +133,5 @@ node src/index.js
 ## License
 
 MIT. Copyright (c) 2026 Cassie Crossley.
+
+The vendored YAML parser in `src/vendor/` is [yaml](https://github.com/eemeli/yaml) 2.9.1, ISC licensed. See `src/vendor/yaml.LICENSE`.
