@@ -25,7 +25,9 @@ test('extractUsesRefs keeps real uses lines and skips comments', () => {
     '      # - uses: ignored/comment@v1',
     '      - run: echo "uses: not-a-ref@v1"',
   ].join('\n');
-  const refs = extractUsesRefs(yaml).map((item) => item.ref);
+  const parsed = extractUsesRefs(yaml);
+  assert.equal(parsed[0].line, 4);
+  const refs = parsed.map((item) => item.ref);
   assert.deepEqual(refs, [
     'actions/checkout@v4',
     'actions/setup-node@v4',
@@ -33,6 +35,54 @@ test('extractUsesRefs keeps real uses lines and skips comments', () => {
     './.github/actions/local',
     'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
   ]);
+});
+
+test('extractUsesRefs reads uses values from parsed YAML, not one line shape', () => {
+  const yaml = [
+    'name: scan',
+    'on: push',
+    'jobs:',
+    '  call:',
+    '    uses: org/repo/.github/workflows/reusable.yml@v1',
+    '  build:',
+    '    steps:',
+    '      - { uses: evil/act@v1 }',
+    '      - "uses": evil/act@v1',
+    '      - "\\u0075ses": evil/act@v1',
+    '      - uses : evil/act@v1',
+    '      - uses:',
+    '          evil/act@v1',
+    '      - uses: !!str evil/act@v1',
+    '      - run: echo "- { uses: evil/not-a-step@v1 }"',
+    '      # - uses: ignored/comment@v1',
+  ].join('\n');
+  const parsed = extractUsesRefs(yaml);
+  assert.deepEqual(parsed.map((item) => item.ref), [
+    'org/repo/.github/workflows/reusable.yml@v1',
+    'evil/act@v1',
+    'evil/act@v1',
+    'evil/act@v1',
+    'evil/act@v1',
+    'evil/act@v1',
+    'evil/act@v1',
+  ]);
+  assert.deepEqual(parsed.map((item) => item.line), [5, 8, 9, 10, 11, 13, 14]);
+});
+
+test('extractUsesRefs resolves an alias used as a uses value', () => {
+  const yaml = [
+    'defs:',
+    '  ref: &ref evil/alias@v1',
+    'jobs:',
+    '  build:',
+    '    steps:',
+    '      - uses: *ref',
+  ].join('\n');
+  assert.deepEqual(extractUsesRefs(yaml).map((item) => item.ref), ['evil/alias@v1']);
+});
+
+test('extractUsesRefs rejects YAML that does not parse', () => {
+  assert.throws(() => extractUsesRefs('jobs: [\n  - uses: evil/act@v1\n'), /YAML|indent|flow|expected|collection/i);
 });
 
 test('extractDockerfileFindings flags curl pipe and remote COPY', () => {

@@ -1,5 +1,5 @@
 name: 'ReleaseLock Gate'
-description: 'Fail or warn when actions are unlocked or not pinned to a commit SHA.'
+description: 'Fail or warn when actions are unlocked or not pinned to a commit SHA. Scans workflow uses refs and local composite actions.'
 author: 'ReleaseLock'
 branding:
   icon: 'shield'
@@ -18,8 +18,8 @@ inputs:
   require-sha-pinning:
     description: >
       When true, uses: refs must be a full 40-character commit SHA.
-      Mutable tags fail. The action sends a JSON boolean. The API also
-      accepts string booleans such as "true" and "false".
+      Mutable tags fail. Accepted values are true, false, yes, no, 1, and 0.
+      Any other value fails the job. The action sends a JSON boolean.
     required: false
     default: 'true'
   allow-list:
@@ -30,13 +30,16 @@ inputs:
     required: false
     default: ''
   api-base:
-    description: 'ReleaseLock API base URL with no trailing slash.'
+    description: >
+      ReleaseLock API base URL with no trailing slash. Must be https.
+      http is accepted only for localhost, 127.0.0.1, or ::1.
     required: false
     default: 'https://releaselock.dev'
   scan-dockerfiles:
     description: >
       Warn on Dockerfile ADD/COPY http(s) URLs and curl piped to a shell.
-      These warnings do not fail the job.
+      These warnings do not fail the job. Accepted values are true, false,
+      yes, no, 1, and 0. Any other value fails the job.
     required: false
     default: 'true'
   workflow-glob:
@@ -55,6 +58,7 @@ inputs:
     description: >
       Send a one-way hash of the repository name so ReleaseLock can count how many
       repos use the gate. The repo name is never sent. Set to false to turn it off.
+      Accepted values are true, false, yes, no, 1, and 0. Any other value fails the job.
     required: false
     default: 'true'
 
